@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<title>Nomad Wire</title>
+<title>Nomad Wire — offline page</title>
 <style>
   :root { --bg:#131315; --panel:#1c1c1f; --panel-2:#242428; --ink:#ededf0; --dim:#9a9aa2;
           --red:#c8503f; --green:#4ea87a; --amber:#d69a3c; }
@@ -59,6 +59,7 @@
         <input id="port" value="48312" inputmode="numeric"></div>
     </div>
     <button id="connect" class="primary">Connect to Nomad</button>
+    <button id="figure" disabled>Send the female model into Nomad</button>
     <button id="scene" disabled>Pull the scene</button>
     <button id="save" disabled>Save capture file</button>
     <button id="copy" disabled>Copy summary as text</button>
@@ -80,7 +81,8 @@
 // Framing is one frame per WebSocket binary message:
 //   uint32 BIG-ENDIAN json size | uint32 BIG-ENDIAN binary size | json | binary
 //
-// This client is read-only: it accepts scene data and never sends geometry back.
+// It reads scene data from Nomad and can push a prepared mesh into the scene
+// (see pushMesh), which Nomad applies as an explicit transfer.
 
 const PROTOCOL = 1;
 const MAX_JSON = 50 * 1024 * 1024;
@@ -139,6 +141,50 @@ function decodeFrames(bytes) {
 
 function shortId(value) {
   return typeof value === "string" ? value.slice(0, 8) : "";
+}
+
+function base64ToBytes(text) {
+  if (typeof atob === "function") {
+    const raw = atob(text);
+    const out = new Uint8Array(raw.length);
+    for (let i = 0; i < raw.length; i += 1) out[i] = raw.charCodeAt(i);
+    return out;
+  }
+  return new Uint8Array(Buffer.from(text, "base64"));
+}
+
+// A mesh descriptor is a quantized mesh: int16 positions in [0,1] per axis
+// (scaled by origin/span) and uint16 triangle indices.
+function expandMesh(descriptor) {
+  const { vertexCount, faceCount, origin, span, positions, indices } = descriptor;
+  const rawPositions = base64ToBytes(positions);
+  const rawIndices = base64ToBytes(indices);
+  if (rawPositions.length !== vertexCount * 6) {
+    throw new Error(`mesh payload: expected ${vertexCount * 6} position bytes, got ${rawPositions.length}`);
+  }
+  if (rawIndices.length !== faceCount * 6) {
+    throw new Error(`mesh payload: expected ${faceCount * 6} index bytes, got ${rawIndices.length}`);
+  }
+  const quantized = new Int16Array(rawPositions.buffer, rawPositions.byteOffset, vertexCount * 3);
+  const corners = new Uint16Array(rawIndices.buffer, rawIndices.byteOffset, faceCount * 3);
+
+  const points = new Float32Array(vertexCount * 3);
+  for (let i = 0; i < vertexCount; i += 1) {
+    for (let axis = 0; axis < 3; axis += 1) {
+      const unit = (quantized[i * 3 + axis] + 32768) / 65535;
+      points[i * 3 + axis] = origin[axis] + unit * span[axis];
+    }
+  }
+
+  // Nomad wants int32x4 per face; a triangle fills the fourth slot with -1.
+  const faces = new Int32Array(faceCount * 4);
+  for (let f = 0; f < faceCount; f += 1) {
+    faces[f * 4] = corners[f * 3];
+    faces[f * 4 + 1] = corners[f * 3 + 1];
+    faces[f * 4 + 2] = corners[f * 3 + 2];
+    faces[f * 4 + 3] = -1;
+  }
+  return { points, faces };
 }
 
 class NomadBridge {
@@ -242,6 +288,52 @@ class NomadBridge {
     if (!this._ws || this._ws.readyState !== 1) return false;
     this._ws.send(encodeFrame(header, binary));
     return true;
+  }
+
+  // Sends one complete mesh into Nomad's scene. live_sync:false marks it an
+  // explicit transfer, which Nomad applies whether or not live sync is on.
+  pushMesh(mesh, { offset = [0, 0, 0], name = "", meshId = cryptoId(), geometryId = cryptoId() } = {}) {
+    if (!this.connected) {
+      this._emit({ type: "log", text: "not linked to Nomad yet", kind: "warn" });
+      return false;
+    }
+    // either a prepared mesh (points + faces) or a quantized descriptor
+    const { points, faces } = mesh.faces instanceof Int32Array ? mesh : expandMesh(mesh);
+    const vertexCount = points.length / 3;
+    const faceCount = faces.length / 4;
+    const binary = new Uint8Array(points.byteLength + faces.byteLength);
+    binary.set(new Uint8Array(points.buffer, points.byteOffset, points.byteLength), 0);
+    binary.set(new Uint8Array(faces.buffer, faces.byteOffset, faces.byteLength), points.byteLength);
+
+    const header = {
+      type: "mesh_full",
+      mesh_id: meshId,
+      geometry_id: geometryId,
+      name: name || mesh.name || "Mesh",
+      vertex_count: vertexCount,
+      face_count: faceCount,
+      binary_size: binary.length,
+      coordinate_system: "nomad_y_up",
+      world_matrix: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, offset[0], offset[1], offset[2], 1],
+      smooth_shading: true,
+      visible: true,
+      live_sync: false,
+      replace_topology: true,
+      position_offset: 0,
+      position_format: "float32x3",
+      face_offset: points.byteLength,
+      face_format: "int32x4",
+      request_id: "send-" + meshId.slice(0, 8),
+    };
+    const sent = this.send(header, binary);
+    this._emit({
+      type: "log",
+      text: sent
+        ? `sent ${header.name}: ${faceCount.toLocaleString()} triangles, ${Math.round(binary.length / 1024)}KB`
+        : "could not send: the socket is not open",
+      kind: sent ? "info" : "err",
+    });
+    return sent;
   }
 
   requestScene() {
@@ -355,6 +447,14 @@ class NomadBridge {
         this._emit({ type: "log", text: `Nomad error: ${header.message}`, kind: "err" });
         break;
 
+      case "mesh_ack":
+        this._emit({
+          type: "ack",
+          meshId: header.mesh_id || "",
+          text: `Nomad accepted the mesh (${shortId(header.mesh_id)}) — look in the object list`,
+        });
+        break;
+
       case "mesh_full": {
         const record = {
           mesh_id: header.mesh_id || "",
@@ -450,12 +550,429 @@ function cryptoId() {
   return `r${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
 }
 
+// Builds the female base mesh in the browser.
+// This is a direct port of wired/figure/gen_female.py: same profile, same
+// primitives in the same order, same smooth union, same grid, same marching
+// tetrahedra, same weld and Taubin smoothing. wired/test/push.test.mjs checks
+// that it produces the same mesh as the Python generator wrote to disk, so the
+// page never ships an 800KB payload and the two cannot drift.
+
+const KS = 0.035;
+
+// torso loft: y, half-width, half-depth, z offset
+const PROF = [
+  [0.855, 0.096, 0.070, 0.012],
+  [0.910, 0.120, 0.088, 0.0],
+  [0.960, 0.138, 0.099, -0.010],
+  [1.020, 0.176, 0.116, -0.016],
+  [1.075, 0.163, 0.104, -0.008],
+  [1.120, 0.137, 0.091, -0.002],
+  [1.175, 0.131, 0.088, 0.0],
+  [1.230, 0.147, 0.099, 0.004],
+  [1.290, 0.159, 0.104, 0.004],
+  [1.355, 0.169, 0.096, 0.0],
+  [1.395, 0.175, 0.088, 0.0],
+  [1.418, 0.174, 0.085, 0.0],
+  [1.438, 0.166, 0.081, 0.0],
+  [1.455, 0.150, 0.076, 0.0],
+  [1.470, 0.128, 0.071, 0.0],
+  [1.485, 0.096, 0.064, 0.0],
+  [1.505, 0.055, 0.048, 0.0],
+  [1.535, 0.022, 0.020, 0.0],
+];
+
+const lerp = (a, b, t) => a + (b - a) * t;
+
+function profAt(y) {
+  if (y <= PROF[0][0]) return [PROF[0][1], PROF[0][2], PROF[0][3]];
+  const last = PROF[PROF.length - 1];
+  if (y >= last[0]) return [last[1], last[2], last[3]];
+  for (let i = 0; i < PROF.length - 1; i += 1) {
+    const y0 = PROF[i][0];
+    const y1 = PROF[i + 1][0];
+    if (y >= y0 && y <= y1) {
+      let t = (y - y0) / (y1 - y0);
+      t = t * t * (3 - 2 * t);
+      return [
+        lerp(PROF[i][1], PROF[i + 1][1], t),
+        lerp(PROF[i][2], PROF[i + 1][2], t),
+        lerp(PROF[i][3], PROF[i + 1][3], t),
+      ];
+    }
+  }
+  return [last[1], last[2], last[3]];
+}
+
+const ELLIPSOID = 0;
+const CONE = 1;
+const LOFT = 2;
+const shapes = [];
+
+function ell(c, r) {
+  shapes.push({ k: ELLIPSOID, x: c[0], y: c[1], z: c[2], rx: r[0], ry: r[1], rz: r[2] });
+}
+
+function cone(a, b, ra, rb) {
+  shapes.push({ k: CONE, ax: a[0], ay: a[1], az: a[2], bx: b[0], by: b[1], bz: b[2], ra, rb });
+}
+
+function addShapes() {
+  shapes.push({ k: LOFT, yb: 0.855, yt: 1.535 });
+  for (const s of [1, -1]) {
+    ell([s * 0.076, 1.004, -0.082], [0.086, 0.082, 0.070]); // glutes
+    ell([s * 0.070, 1.278, 0.086], [0.058, 0.056, 0.050]); // breast
+    ell([s * 0.160, 1.408, 0.0], [0.050, 0.048, 0.050]); // deltoid
+    cone([s * 0.172, 1.400, 0.0], [s * 0.238, 1.150, 0.012], 0.048, 0.036); // upper arm
+    cone([s * 0.238, 1.150, 0.012], [s * 0.288, 0.930, 0.030], 0.036, 0.026); // forearm
+    ell([s * 0.297, 0.868, 0.038], [0.023, 0.056, 0.037]); // hand
+    ell([s * 0.088, 0.998, 0.0], [0.086, 0.078, 0.084]); // pelvis
+    cone([s * 0.086, 0.995, 0.0], [s * 0.079, 0.545, 0.006], 0.096, 0.064); // thigh
+    ell([s * 0.079, 0.545, 0.008], [0.056, 0.050, 0.055]); // knee
+    cone([s * 0.079, 0.540, 0.004], [s * 0.072, 0.090, -0.004], 0.062, 0.033); // calf
+    ell([s * 0.072, 0.085, 0.0], [0.034, 0.036, 0.034]); // ankle
+    ell([s * 0.073, 0.045, 0.058], [0.043, 0.036, 0.100]); // foot
+  }
+  cone([0.0, 1.405, 0.0], [0.0, 1.508, 0.0], 0.054, 0.042); // neck
+  ell([0.0, 1.575, 0.006], [0.078, 0.098, 0.086]); // skull
+  ell([0.0, 1.512, 0.024], [0.057, 0.050, 0.057]); // jaw
+}
+
+function shapeDistance(sh, px, py, pz) {
+  if (sh.k === LOFT) {
+    const p = profAt(py);
+    const rx = p[0];
+    const rz = p[1];
+    const zc = p[2];
+    const qx = px / rx;
+    const qz = (pz - zc) / rz;
+    const radial = (Math.sqrt(qx * qx + qz * qz) - 1) * (rx < rz ? rx : rz);
+    let d = radial;
+    if (py - sh.yt > d) d = py - sh.yt;
+    if (sh.yb - py > d) d = sh.yb - py;
+    return d;
+  }
+  if (sh.k === ELLIPSOID) {
+    const x = (px - sh.x) / sh.rx;
+    const y = (py - sh.y) / sh.ry;
+    const z = (pz - sh.z) / sh.rz;
+    const k = Math.sqrt(x * x + y * y + z * z);
+    const smallest = Math.min(sh.rx, sh.ry, sh.rz);
+    return (k - 1) * smallest;
+  }
+  const dx = sh.bx - sh.ax;
+  const dy = sh.by - sh.ay;
+  const dz = sh.bz - sh.az;
+  const len2 = dx * dx + dy * dy + dz * dz;
+  const qx = px - sh.ax;
+  const qy = py - sh.ay;
+  const qz = pz - sh.az;
+  let t = (qx * dx + qy * dy + qz * dz) / len2;
+  t = t < 0 ? 0 : t > 1 ? 1 : t;
+  const r = sh.ra + (sh.rb - sh.ra) * t;
+  const ex = qx - t * dx;
+  const ey = qy - t * dy;
+  const ez = qz - t * dz;
+  return Math.sqrt(ex * ex + ey * ey + ez * ez) - r;
+}
+
+function sdf(px, py, pz) {
+  let d = 1e9;
+  for (let i = 0; i < shapes.length; i += 1) {
+    const di = shapeDistance(shapes[i], px, py, pz);
+    const lo = di < d ? di : d;
+    const hi = di < d ? d : di;
+    const h = KS - (hi - lo);
+    d = h > 0 ? lo - (h / KS) * (h / KS) * KS * 0.25 : lo;
+  }
+  return d;
+}
+
+const X0 = -0.355;
+const X1 = 0.355;
+const Y0 = -0.015;
+const Y1 = 1.680;
+const Z0 = -0.230;
+const Z1 = 0.200;
+const STEP = 0.0145;
+
+const TETS = [
+  [0, 1, 2, 6],
+  [0, 2, 3, 6],
+  [0, 3, 7, 6],
+  [0, 7, 4, 6],
+  [0, 4, 5, 6],
+  [0, 5, 1, 6],
+];
+const CORNERS = [
+  [0, 0, 0],
+  [1, 0, 0],
+  [1, 1, 0],
+  [0, 1, 0],
+  [0, 0, 1],
+  [1, 0, 1],
+  [1, 1, 1],
+  [0, 1, 1],
+];
+
+function buildFemaleMesh() {
+  shapes.length = 0;
+  addShapes();
+
+  const nx = Math.trunc((X1 - X0) / STEP) + 1;
+  const ny = Math.trunc((Y1 - Y0) / STEP) + 1;
+  const nz = Math.trunc((Z1 - Z0) / STEP) + 1;
+  const at = (i, j, k) => (k * ny + j) * nx + i;
+
+  const gx = new Float64Array(nx);
+  const gy = new Float64Array(ny);
+  const gz = new Float64Array(nz);
+  for (let i = 0; i < nx; i += 1) gx[i] = X0 + i * STEP;
+  for (let j = 0; j < ny; j += 1) gy[j] = Y0 + j * STEP;
+  for (let k = 0; k < nz; k += 1) gz[k] = Z0 + k * STEP;
+
+  const field = new Float64Array(nx * ny * nz);
+  for (let k = 0; k < nz; k += 1) {
+    for (let j = 0; j < ny; j += 1) {
+      const base = (k * ny + j) * nx;
+      for (let i = 0; i < nx; i += 1) field[base + i] = sdf(gx[i], gy[j], gz[k]);
+    }
+  }
+
+  const verts = []; // flat xyz
+  const seen = new Map();
+  const tris = []; // flat abc
+
+  function edgeVertex(ga, gb, pa, pb, fa, fb) {
+    const key = ga < gb ? ga * 1000000 + gb : gb * 1000000 + ga;
+    const got = seen.get(key);
+    if (got !== undefined) return got;
+    const t = fa !== fb ? fa / (fa - fb) : 0.5;
+    const index = verts.length / 3;
+    verts.push(
+      pa[0] + t * (pb[0] - pa[0]),
+      pa[1] + t * (pb[1] - pa[1]),
+      pa[2] + t * (pb[2] - pa[2])
+    );
+    seen.set(key, index);
+    return index;
+  }
+
+  const cellIndex = new Int32Array(8);
+  const cellValue = new Float64Array(8);
+  const cellPos = new Array(8);
+
+  for (let k = 0; k < nz - 1; k += 1) {
+    for (let j = 0; j < ny - 1; j += 1) {
+      for (let i = 0; i < nx - 1; i += 1) {
+        let neg = false;
+        let pos = false;
+        for (let c = 0; c < 8; c += 1) {
+          const ci = i + CORNERS[c][0];
+          const cj = j + CORNERS[c][1];
+          const ck = k + CORNERS[c][2];
+          const gi = at(ci, cj, ck);
+          cellIndex[c] = gi;
+          cellValue[c] = field[gi];
+          cellPos[c] = [gx[ci], gy[cj], gz[ck]];
+          if (field[gi] < 0) neg = true;
+          else pos = true;
+        }
+        if (!(neg && pos)) continue;
+
+        for (let t = 0; t < 6; t += 1) {
+          const tet = TETS[t];
+          const v0 = tet[0];
+          const v1 = tet[1];
+          const v2 = tet[2];
+          const v3 = tet[3];
+          const s0 = cellValue[v0];
+          const s1 = cellValue[v1];
+          const s2 = cellValue[v2];
+          const s3 = cellValue[v3];
+          let inside = 0;
+          if (s0 < 0) inside += 1;
+          if (s1 < 0) inside += 1;
+          if (s2 < 0) inside += 1;
+          if (s3 < 0) inside += 1;
+          if (inside === 0 || inside === 4) continue;
+          const idx = [v0, v1, v2, v3];
+          const val = [s0, s1, s2, s3];
+          if (inside === 1 || inside === 3) {
+            let lone = 0;
+            for (let m = 0; m < 4; m += 1) {
+              if (inside === 1 ? val[m] < 0 : val[m] >= 0) {
+                lone = m;
+                break;
+              }
+            }
+            const p = [];
+            for (let m = 0; m < 4; m += 1) {
+              if (m === lone) continue;
+              const a = lone;
+              const b = m;
+              p.push(
+                edgeVertex(cellIndex[idx[a]], cellIndex[idx[b]], cellPos[idx[a]], cellPos[idx[b]], val[a], val[b])
+              );
+            }
+            tris.push(p[0], p[1], p[2]);
+          } else {
+            const ins = [];
+            const outs = [];
+            for (let m = 0; m < 4; m += 1) (val[m] < 0 ? ins : outs).push(m);
+            const a0 = ins[0];
+            const a1 = ins[1];
+            const o0 = outs[0];
+            const o1 = outs[1];
+            const p0 = edgeVertex(cellIndex[idx[a0]], cellIndex[idx[o0]], cellPos[idx[a0]], cellPos[idx[o0]], val[a0], val[o0]);
+            const p1 = edgeVertex(cellIndex[idx[a0]], cellIndex[idx[o1]], cellPos[idx[a0]], cellPos[idx[o1]], val[a0], val[o1]);
+            const p2 = edgeVertex(cellIndex[idx[a1]], cellIndex[idx[o1]], cellPos[idx[a1]], cellPos[idx[o1]], val[a1], val[o1]);
+            const p3 = edgeVertex(cellIndex[idx[a1]], cellIndex[idx[o0]], cellPos[idx[a1]], cellPos[idx[o0]], val[a1], val[o0]);
+            tris.push(p0, p1, p2);
+            tris.push(p0, p2, p3);
+          }
+        }
+      }
+    }
+  }
+
+  // weld coincident corner vertices left by the grid
+  const byPosition = new Map();
+  const remap = new Int32Array(verts.length / 3);
+  const welded = [];
+  for (let i = 0; i < verts.length / 3; i += 1) {
+    const key =
+      Math.round(verts[i * 3] * 1e6) +
+      "," +
+      Math.round(verts[i * 3 + 1] * 1e6) +
+      "," +
+      Math.round(verts[i * 3 + 2] * 1e6);
+    const got = byPosition.get(key);
+    if (got === undefined) {
+      const index = welded.length / 3;
+      byPosition.set(key, index);
+      welded.push(verts[i * 3], verts[i * 3 + 1], verts[i * 3 + 2]);
+      remap[i] = index;
+    } else {
+      remap[i] = got;
+    }
+  }
+  const weldedTris = [];
+  for (let t = 0; t < tris.length; t += 3) {
+    const a = remap[tris[t]];
+    const b = remap[tris[t + 1]];
+    const c = remap[tris[t + 2]];
+    if (a === b || b === c || a === c) continue;
+    weldedTris.push(a, b, c);
+  }
+
+  // orient every triangle outward using the marching field's own gradient
+  function outward(a, b, c) {
+    const ax = welded[a * 3];
+    const ay = welded[a * 3 + 1];
+    const az = welded[a * 3 + 2];
+    const ux = welded[b * 3] - ax;
+    const uy = welded[b * 3 + 1] - ay;
+    const uz = welded[b * 3 + 2] - az;
+    const vx = welded[c * 3] - ax;
+    const vy = welded[c * 3 + 1] - ay;
+    const vz = welded[c * 3 + 2] - az;
+    const nxv = uy * vz - uz * vy;
+    const nyv = uz * vx - ux * vz;
+    const nzv = ux * vy - uy * vx;
+    const mx = (ax + welded[b * 3] + welded[c * 3]) / 3;
+    const my = (ay + welded[b * 3 + 1] + welded[c * 3 + 1]) / 3;
+    const mz = (az + welded[b * 3 + 2] + welded[c * 3 + 2]) / 3;
+    const i = Math.min(nx - 2, Math.max(0, Math.trunc((mx - X0) / STEP)));
+    const j = Math.min(ny - 2, Math.max(0, Math.trunc((my - Y0) / STEP)));
+    const k = Math.min(nz - 2, Math.max(0, Math.trunc((mz - Z0) / STEP)));
+    const gx0 = field[at(i + 1, j, k)] - field[at(i, j, k)];
+    const gy0 = field[at(i, j + 1, k)] - field[at(i, j, k)];
+    const gz0 = field[at(i, j, k + 1)] - field[at(i, j, k)];
+    return nxv * gx0 + nyv * gy0 + nzv * gz0 >= 0;
+  }
+  const oriented = [];
+  for (let t = 0; t < weldedTris.length; t += 3) {
+    const a = weldedTris[t];
+    const b = weldedTris[t + 1];
+    const c = weldedTris[t + 2];
+    if (outward(a, b, c)) oriented.push(a, b, c);
+    else oriented.push(a, c, b);
+  }
+
+  // Taubin smoothing: kills the grid's staircase without shrinking the form
+  const count = welded.length / 3;
+  const neighbours = new Array(count);
+  for (let i = 0; i < count; i += 1) neighbours[i] = new Set();
+  for (let t = 0; t < oriented.length; t += 3) {
+    const a = oriented[t];
+    const b = oriented[t + 1];
+    const c = oriented[t + 2];
+    neighbours[a].add(b);
+    neighbours[a].add(c);
+    neighbours[b].add(a);
+    neighbours[b].add(c);
+    neighbours[c].add(a);
+    neighbours[c].add(b);
+  }
+  for (let i = 0; i < count; i += 1) neighbours[i] = [...neighbours[i]];
+
+  function smoothOnce(src, lambda) {
+    const out = new Float64Array(src.length);
+    for (let i = 0; i < count; i += 1) {
+      const nb = neighbours[i];
+      if (!nb.length) {
+        out[i * 3] = src[i * 3];
+        out[i * 3 + 1] = src[i * 3 + 1];
+        out[i * 3 + 2] = src[i * 3 + 2];
+        continue;
+      }
+      let sx = 0;
+      let sy = 0;
+      let sz = 0;
+      for (let m = 0; m < nb.length; m += 1) {
+        const o = nb[m] * 3;
+        sx += src[o];
+        sy += src[o + 1];
+        sz += src[o + 2];
+      }
+      const inv = 1 / nb.length;
+      out[i * 3] = src[i * 3] + lambda * (sx * inv - src[i * 3]);
+      out[i * 3 + 1] = src[i * 3 + 1] + lambda * (sy * inv - src[i * 3 + 1]);
+      out[i * 3 + 2] = src[i * 3 + 2] + lambda * (sz * inv - src[i * 3 + 2]);
+    }
+    return out;
+  }
+
+  let points = new Float64Array(welded);
+  for (let pass = 0; pass < 3; pass += 1) {
+    points = smoothOnce(points, 0.55);
+    points = smoothOnce(points, -0.56);
+  }
+
+  const faceCount = oriented.length / 3;
+  const faces = new Int32Array(faceCount * 4);
+  for (let f = 0; f < faceCount; f += 1) {
+    faces[f * 4] = oriented[f * 3];
+    faces[f * 4 + 1] = oriented[f * 3 + 1];
+    faces[f * 4 + 2] = oriented[f * 3 + 2];
+    faces[f * 4 + 3] = -1;
+  }
+
+  return {
+    name: "Female Base",
+    vertexCount: count,
+    faceCount,
+    points: Float32Array.from(points),
+    faces,
+  };
+}
+
 
 // ---------- page wiring ----------
 const $ = (id) => document.getElementById(id);
 const hostEl = $("host"), portEl = $("port"), logEl = $("log"), statusEl = $("status");
 const statusText = $("statusText"), connectBtn = $("connect"), sceneBtn = $("scene");
-const saveBtn = $("save"), copyBtn = $("copy");
+const saveBtn = $("save"), copyBtn = $("copy"), figureBtn = $("figure");
 const statObjects = $("statObjects"), statVerts = $("statVerts"), statSize = $("statSize");
 let bridge = null, vertexTotal = 0;
 
@@ -475,6 +992,7 @@ function setStatus(text, kind) {
 function setButtons() {
   const live = Boolean(bridge && bridge.connected);
   sceneBtn.disabled = !live;
+  figureBtn.disabled = !live;
   const has = Boolean(bridge && bridge.captureBytes() > 0);
   saveBtn.disabled = !has;
   copyBtn.disabled = !has;
@@ -491,6 +1009,7 @@ connectBtn.addEventListener("click", () => {
   vertexTotal = 0;
   const host = hostEl.value.trim() || "127.0.0.1";
   const port = portEl.value.trim() || "48312";
+  try { localStorage.setItem("nomad-last", JSON.stringify({ host: host, port: port })); } catch (e) {}
   bridge = new NomadBridge({
     clientName: "Freebuff Wired",
     onEvent: (event) => {
@@ -519,6 +1038,7 @@ connectBtn.addEventListener("click", () => {
             Math.round(event.mesh.binary_bytes / 1024) + "KB");
         paint(); setButtons();
       }
+      if (event.type === "ack") log(event.text, "info");
       if (event.type === "capture") { paint(); setButtons(); }
     },
   });
@@ -533,6 +1053,20 @@ sceneBtn.addEventListener("click", () => {
   if (!bridge || !bridge.connected) return;
   log("asking Nomad for the whole scene…");
   bridge.requestScene();
+});
+
+figureBtn.addEventListener("click", () => {
+  if (!bridge || !bridge.connected) return;
+  figureBtn.disabled = true;
+  log("building the mesh…");
+  try {
+    const mesh = buildFemaleMesh();
+    log("built " + mesh.faceCount.toLocaleString() + " triangles on this device");
+    bridge.pushMesh(mesh, { offset: [1.25, 0, 0] });
+  } catch (e) {
+    log("could not build the mesh: " + e.message, "err");
+  }
+  figureBtn.disabled = false;
 });
 
 saveBtn.addEventListener("click", () => {
@@ -561,6 +1095,11 @@ copyBtn.addEventListener("click", async () => {
     log(text, "info");
   }
 });
+
+try {
+  const last = JSON.parse(localStorage.getItem("nomad-last") || "null");
+  if (last && last.port) { hostEl.value = last.host || hostEl.value; portEl.value = last.port; }
+} catch (e) {}
 
 setStatus("Not connected", "idle");
 log(location.protocol === "file:"
