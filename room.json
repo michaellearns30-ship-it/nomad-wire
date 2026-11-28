@@ -1,0 +1,11 @@
+{
+  "id": "bungalow-1",
+  "note": "the Beverly bungalow, standing 12m along X",
+  "objects": [
+    {
+      "model": "bungalow",
+      "name": "Beverly Bungalow",
+      "offset": [12, 0, 0]
+    }
+  ]
+}
