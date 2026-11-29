@@ -1,11 +1,11 @@
 {
-  "id": "bungalow-1",
-  "note": "the Beverly bungalow, standing 12m along X",
+  "id": "torso-1",
+  "note": "the female torso: four masses fused into one",
   "objects": [
     {
-      "model": "bungalow",
-      "name": "Beverly Bungalow",
-      "offset": [12, 0, 0]
+      "model": "torso",
+      "name": "Female Torso",
+      "offset": [0, 0, 0]
     }
   ]
 }
