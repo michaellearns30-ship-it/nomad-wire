@@ -68,36 +68,23 @@
 <script>
 // The Link client, the mesher and the room poller are not copied onto this page:
 // they are read from this project's own room build, pinned to the commit that
-// shipped it. What is new here is the torso and the page wiring.
+// shipped it. What is new here is the body and the page wiring.
 const BUNDLE = globalThis.__nomadBundle ||
   "https://raw.githubusercontent.com/michaellearns30-ship-it/nomad-wire/b2ac729a4a7dd7922558056c710c0ea964a40f00/room.html";
 const MARK = "// ---------- page wiring ----------";
 
-// ---- the torso -------------------------------------------------------------
-// The four masses from the video, with the profile rows and primitives the
-// generator in wired/figure/gen_torso.mjs marches into files/female-torso.glb.
+// ---- the body --------------------------------------------------------------
+// The masses from the video — torso, hips, bust, neck — plus the limbs the tube
+// tool makes, with the profile rows and primitives the generator in
+// wired/figure/gen_body.mjs marches into files/female-body.glb.
 const PROFILE = [
-  [0.870, 0.118, 0.088, -0.004],
-  [0.910, 0.140, 0.102, -0.005],
-  [0.955, 0.152, 0.112, -0.006],
-  [0.995, 0.152, 0.110, -0.006],
-  [1.038, 0.145, 0.105, -0.004],
-  [1.075, 0.137, 0.099, -0.002],
-  [1.120, 0.129, 0.094, 0.000],
-  [1.165, 0.132, 0.095, 0.000],
-  [1.210, 0.143, 0.100, 0.002],
-  [1.260, 0.152, 0.104, 0.002],
-  [1.310, 0.158, 0.105, 0.000],
-  [1.355, 0.163, 0.099, 0.000],
-  [1.378, 0.169, 0.093, 0.000],
-  [1.395, 0.171, 0.089, 0.000],
-  [1.410, 0.165, 0.085, 0.000],
-  [1.424, 0.152, 0.080, 0.000],
-  [1.438, 0.136, 0.075, 0.000],
-  [1.452, 0.113, 0.069, 0.001],
-  [1.466, 0.088, 0.062, 0.002],
-  [1.480, 0.063, 0.055, 0.003],
-  [1.492, 0.044, 0.048, 0.004],
+  [0.745, 0.048, 0.048, -0.004], [0.765, 0.092, 0.072, -0.006], [0.792, 0.132, 0.090, -0.007],
+  [0.822, 0.157, 0.100, -0.008], [0.860, 0.168, 0.107, -0.010], [0.905, 0.175, 0.110, -0.010],
+  [0.950, 0.170, 0.107, -0.008], [0.995, 0.158, 0.100, -0.004], [1.040, 0.135, 0.094, -0.001],
+  [1.070, 0.126, 0.090, 0.000], [1.110, 0.124, 0.089, 0.000], [1.150, 0.129, 0.091, 0.000],
+  [1.200, 0.143, 0.096, 0.000], [1.250, 0.154, 0.100, 0.000], [1.300, 0.161, 0.100, 0.000],
+  [1.340, 0.166, 0.096, 0.000], [1.375, 0.170, 0.090, 0.000], [1.395, 0.167, 0.086, 0.000],
+  [1.415, 0.152, 0.082, 0.001], [1.432, 0.128, 0.075, 0.003], [1.450, 0.100, 0.066, 0.005],
 ];
 
 // the loft eases row to row, which flattens the surface at every row; sampling a
@@ -105,9 +92,7 @@ const PROFILE = [
 function denseProfile(rows, step) {
   const at = (i) => rows[Math.max(0, Math.min(rows.length - 1, i))];
   const out = [];
-  const first = rows[0][0];
-  const last = rows[rows.length - 1][0];
-  for (let y = first; y <= last + 1e-9; y += step) {
+  for (let y = rows[0][0]; y <= rows[rows.length - 1][0] + 1e-9; y += step) {
     let i = 0;
     while (i < rows.length - 2 && y > rows[i + 1][0]) i += 1;
     const p0 = at(i - 1), p1 = rows[i], p2 = rows[i + 1] || rows[i], p3 = at(i + 2);
@@ -126,22 +111,75 @@ function denseProfile(rows, step) {
   return out;
 }
 
-const TORSO = {
-  name: "Female Torso",
-  grid: [-0.235, 0.235, 0.780, 1.600, -0.200, 0.190, 0.005],
-  ks: 0.045,
-  smooth: 12,
-  shapes: [
-    { k: "L", yb: 0.870, yt: 1.492, p: denseProfile(PROFILE, 0.004), tag: "torso" },
-    { k: "e", x: 0, y: 0.930, z: -0.010, rx: 0.178, ry: 0.120, rz: 0.125, tag: "hip" },
-    { k: "e", x: 0.070, y: 0.905, z: -0.082, rx: 0.092, ry: 0.085, rz: 0.078, tag: "hip" },
-    { k: "e", x: -0.070, y: 0.905, z: -0.082, rx: 0.092, ry: 0.085, rz: 0.078, tag: "hip" },
-    { k: "e", x: 0.082, y: 1.283, z: 0.072, rx: 0.075, ry: 0.072, rz: 0.055, tag: "breast" },
-    { k: "e", x: -0.082, y: 1.283, z: 0.072, rx: 0.075, ry: 0.072, rz: 0.055, tag: "breast" },
-    { k: "c", ax: 0, ay: 1.360, az: 0.000, bx: 0, by: 1.575, bz: 0.012, ra: 0.060, rb: 0.050, tag: "neck" },
-    { k: "b", x: 0, y: 1.620, z: 0, hx: 0.300, hy: 0.060, hz: 0.300, neg: true },
-  ],
+const BODY_SHAPES = [{ k: "L", yb: 0.745, yt: 1.450, p: denseProfile(PROFILE, 0.004), tag: "torso" }];
+const add = (sh) => BODY_SHAPES.push(sh);
+
+// hips: pelvis, lower belly, seat
+add({ k: "e", x: 0, y: 0.835, z: -0.008, rx: 0.158, ry: 0.115, rz: 0.112, tag: "hip" });
+add({ k: "e", x: 0, y: 0.905, z: 0.046, rx: 0.120, ry: 0.085, rz: 0.072, tag: "torso" });
+add({ k: "e", x: 0, y: 0.855, z: -0.030, rx: 0.152, ry: 0.100, rz: 0.090, tag: "hip" });
+
+// bust: one ellipsoid, mirrored, most of it inside the chest
+for (const s of [1, -1]) {
+  add({ k: "e", x: s * 0.078, y: 1.255, z: 0.078, rx: 0.072, ry: 0.068, rz: 0.052, tag: "breast" });
+}
+
+// neck, cut flat at the top for a head later
+add({ k: "c", ax: 0, ay: 1.380, az: 0.002, bx: 0, by: 1.545, bz: 0.014, ra: 0.066, rb: 0.047, tag: "neck" });
+add({ k: "b", x: 0, y: 1.585, z: 0, hx: 0.30, hy: 0.045, hz: 0.30, neg: true });
+
+// arms: the tube tool — shoulder, elbow, wrist, each a tapered segment
+for (const s of [1, -1]) {
+  add({ k: "e", x: s * 0.172, y: 1.372, z: 0.000, rx: 0.068, ry: 0.084, rz: 0.062, tag: "shoulder" });
+  const arm = [
+    [0.172, 1.380, 0.000, 0.052],
+    [0.232, 1.140, 0.020, 0.036],
+    [0.270, 0.890, 0.046, 0.028],
+  ];
+  for (let i = 0; i < arm.length - 1; i += 1) {
+    const a = arm[i], b = arm[i + 1];
+    add({ k: "c", ax: s * a[0], ay: a[1], az: a[2], bx: s * b[0], by: b[1], bz: b[2], ra: a[3], rb: b[3], tag: "arm" });
+  }
+  // the hand: a mitten with a thumb, the finish his hands have at this stage
+  add({ k: "e", x: s * 0.278, y: 0.852, z: 0.050, rx: 0.032, ry: 0.062, rz: 0.044, tag: "hand" });
+  add({ k: "c", ax: s * 0.258, ay: 0.870, az: 0.076, bx: s * 0.263, by: 0.822, bz: 0.098, ra: 0.013, rb: 0.009, tag: "hand" });
+}
+
+// legs: the tube starts inside the pelvis, then hip, knee, calf, ankle
+for (const s of [1, -1]) {
+  const leg = [
+    [0.082, 0.870, -0.004, 0.062],
+    [0.085, 0.845, -0.004, 0.092],
+    [0.082, 0.465, 0.010, 0.054],
+    [0.086, 0.355, -0.002, 0.058],
+    [0.084, 0.085, 0.004, 0.030],
+  ];
+  for (let i = 0; i < leg.length - 1; i += 1) {
+    const a = leg[i], b = leg[i + 1];
+    add({ k: "c", ax: s * a[0], ay: a[1], az: a[2], bx: s * b[0], by: b[1], bz: b[2], ra: a[3], rb: b[3], tag: "leg" });
+  }
+  // foot: heel ball and a flatter toe, cut flat on the floor
+  add({ k: "e", x: s * 0.084, y: 0.048, z: -0.020, rx: 0.042, ry: 0.046, rz: 0.055, tag: "foot" });
+  add({ k: "e", x: s * 0.084, y: 0.030, z: 0.055, rx: 0.044, ry: 0.030, rz: 0.070, tag: "foot" });
+  add({ k: "b", x: s * 0.084, y: -0.030, z: 0.020, hx: 0.30, hy: 0.030, hz: 0.30, neg: true });
+}
+
+// the small forms that make it read as a person: clavicle, shoulder blade, navel
+for (const s of [1, -1]) {
+  add({ k: "c", ax: s * 0.018, ay: 1.396, az: 0.074, bx: s * 0.150, by: 1.400, bz: 0.036, ra: 0.013, rb: 0.010, tag: "torso" });
+  add({ k: "e", x: s * 0.090, y: 1.300, z: -0.080, rx: 0.055, ry: 0.080, rz: 0.022, tag: "torso" });
+}
+add({ k: "e", x: 0, y: 1.062, z: 0.100, rx: 0.014, ry: 0.014, rz: 0.012, neg: true });
+
+const BODY = {
+  name: "Female Body Base",
+  grid: [-0.340, 0.340, -0.005, 1.580, -0.170, 0.165, 0.007],
+  ks: 0.062,
+  smooth: 18,
+  blur: 1.8,
+  shapes: BODY_SHAPES,
 };
+const MODELS = { body: BODY, torso: BODY };
 
 // ---- the page --------------------------------------------------------------
 const $ = (id) => document.getElementById(id);
@@ -169,12 +207,18 @@ function setStatus(text, kind) {
 function meshFor(model) {
   if (!built.has(model)) {
     if (model === "bungalow") built.set(model, globalThis.buildBungalowMeshes()[0]);
-    else if (model === "torso") {
+    else {
+      const group = MODELS[model];
+      if (!group) throw new Error("unknown model: " + model);
       built.set(
         model,
-        mesher(TORSO.shapes, TORSO.grid, TORSO.name, { ks: TORSO.ks, smooth: TORSO.smooth })
+        mesher(group.shapes, group.grid, group.name, {
+          ks: group.ks,
+          smooth: group.smooth,
+          blur: group.blur,
+        })
       );
-    } else throw new Error("unknown model: " + model);
+    }
   }
   return built.get(model);
 }
@@ -194,7 +238,7 @@ async function runJob(job) {
     // thrown outside the try so the room retries instead of marking the job done
     if (!bridge || !bridge.connected) throw new Error("not linked to Nomad yet");
     try {
-      const model = item.model || "torso";
+      const model = item.model || "body";
       log("building " + model + "…");
       const mesh = scaled(meshFor(model), item.scale || 1);
       const offset = Array.isArray(item.offset) ? item.offset : [0, 0, 0];
@@ -299,7 +343,7 @@ async function boot() {
 globalThis.__nomadRoomPage = {
   get room() { return room; },
   get bridge() { return bridge; },
-  get torso() { return TORSO; },
+  get body() { return BODY; },
   get mesher() { return mesher; },
 };
 
