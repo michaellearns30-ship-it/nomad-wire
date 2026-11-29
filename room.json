@@ -1,11 +1,7 @@
 {
-  "id": "body-1",
-  "note": "the female body base: torso, hips, bust, neck and tube-tool limbs fused",
+  "id": "body-2",
+  "note": "quad retopology — 7,586 quads, even 15 mm grid",
   "objects": [
-    {
-      "model": "body",
-      "name": "Female Body Base",
-      "offset": [0, 0, 0]
-    }
+    { "model": "body-quad", "name": "Female Body Base (quad)", "offset": [0, 0, 0] }
   ]
 }
