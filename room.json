@@ -1,10 +1,10 @@
 {
-  "id": "torso-1",
-  "note": "the female torso: four masses fused into one",
+  "id": "body-1",
+  "note": "the female body base: torso, hips, bust, neck and tube-tool limbs fused",
   "objects": [
     {
-      "model": "torso",
-      "name": "Female Torso",
+      "model": "body",
+      "name": "Female Body Base",
       "offset": [0, 0, 0]
     }
   ]
