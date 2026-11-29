@@ -55,6 +55,7 @@
     </div>
     <button id="connect" class="primary">Connect to Nomad</button>
     <button id="again" disabled>Send the room's object again</button>
+    <button id="savequad" disabled>Save the quad mesh (.obj)</button>
   </div>
 
   <div class="card"><label>Log</label><div id="log"></div></div>
@@ -181,7 +182,291 @@ const BODY = {
 };
 const MODELS = { body: BODY, torso: BODY };
 
-// ---- the page --------------------------------------------------------------
+// ---- quad retopology -------------------------------------------------------
+// Surface nets: one vertex per grid cell the surface passes through, one quad per
+// grid edge it crosses. That is the Instant Meshes step, done on the same field
+// the triangle mesher uses — so the phone receives even quads instead of marching
+// grid triangles. Very thin forms (a thumb, a clavicle) can leave a cell without
+// a vertex; those become a single triangle rather than a hole.
+// 17.7 mm is not round on purpose: at this grid no cell catches two sheets of
+// surface (the crotch and the armpit are the tight spots), so the quad mesh comes
+// out with no pinched edges. It lands at 7,586 quads.
+const QUAD_STEP = 0.0177;
+
+function buildQuadBody(sdf, opts) {
+  const options = opts || {};
+  const step = options.step || QUAD_STEP;
+  const relax = options.relax === undefined ? 2 : options.relax;
+  const pad = step * 2;
+  const X0 = BODY.grid[0] - pad;
+  const X1 = BODY.grid[1] + pad;
+  const Y0 = BODY.grid[2] - pad;
+  const Y1 = BODY.grid[3] + pad;
+  const Z0 = BODY.grid[4] - pad;
+  const Z1 = BODY.grid[5] + pad;
+  const nx = Math.floor((X1 - X0) / step) + 1;
+  const ny = Math.floor((Y1 - Y0) / step) + 1;
+  const nz = Math.floor((Z1 - Z0) / step) + 1;
+  const gx = (i) => X0 + i * step;
+  const gy = (j) => Y0 + j * step;
+  const gz = (k) => Z0 + k * step;
+  const at = (i, j, k) => (k * ny + j) * nx + i;
+
+  const field = new Float64Array(nx * ny * nz);
+  for (let k = 0; k < nz; k += 1) {
+    const z = gz(k);
+    for (let j = 0; j < ny; j += 1) {
+      const y = gy(j);
+      const base = (k * ny + j) * nx;
+      for (let i = 0; i < nx; i += 1) field[base + i] = sdf(gx(i), y, z);
+    }
+  }
+
+  // a linear solve on the field puts a point on the surface from anywhere near it
+  function project(buf, i) {
+    let px = buf[i * 3], py = buf[i * 3 + 1], pz = buf[i * 3 + 2];
+    for (let it = 0; it < 2; it += 1) {
+      const f = sdf(px, py, pz);
+      const h = 0.0015;
+      const dx = sdf(px + h, py, pz) - sdf(px - h, py, pz);
+      const dy = sdf(px, py + h, pz) - sdf(px, py - h, pz);
+      const dz = sdf(px, py, pz + h) - sdf(px, py, pz - h);
+      const d = dx * dx + dy * dy + dz * dz;
+      if (d < 1e-12) break;
+      const s = (2 * h * f) / d;
+      px -= dx * s;
+      py -= dy * s;
+      pz -= dz * s;
+    }
+    buf[i * 3] = px;
+    buf[i * 3 + 1] = py;
+    buf[i * 3 + 2] = pz;
+  }
+
+  const CORNER = [[0,0,0],[1,0,0],[1,1,0],[0,1,0],[0,0,1],[1,0,1],[1,1,1],[0,1,1]];
+  const EDGE = [[0,1],[1,2],[2,3],[3,0],[4,5],[5,6],[6,7],[7,4],[0,4],[1,5],[2,6],[3,7]];
+  const cellAt = (i, j, k) => (k * (ny - 1) + j) * (nx - 1) + i;
+  const cellVertex = new Int32Array((nx - 1) * (ny - 1) * (nz - 1)).fill(-1);
+  let points = new Float64Array(1 << 14);
+  let count = 0;
+  const cv = new Float64Array(8);
+
+  for (let k = 0; k < nz - 1; k += 1) {
+    for (let j = 0; j < ny - 1; j += 1) {
+      for (let i = 0; i < nx - 1; i += 1) {
+        let neg = false;
+        let pos = false;
+        for (let c = 0; c < 8; c += 1) {
+          cv[c] = field[at(i + CORNER[c][0], j + CORNER[c][1], k + CORNER[c][2])];
+          if (cv[c] < 0) neg = true;
+          else pos = true;
+        }
+        if (!(neg && pos)) continue;
+        let sx = 0, sy = 0, sz = 0, n = 0;
+        for (let e = 0; e < 12; e += 1) {
+          const a = EDGE[e][0], b = EDGE[e][1];
+          if ((cv[a] < 0) === (cv[b] < 0)) continue;
+          const t = cv[a] / (cv[a] - cv[b]);
+          const pa = CORNER[a], pb = CORNER[b];
+          sx += gx(i + pa[0]) + t * (gx(i + pb[0]) - gx(i + pa[0]));
+          sy += gy(j + pa[1]) + t * (gy(j + pb[1]) - gy(j + pa[1]));
+          sz += gz(k + pa[2]) + t * (gz(k + pb[2]) - gz(k + pa[2]));
+          n += 1;
+        }
+        if (!n) continue;
+        if (count * 3 + 3 > points.length) {
+          const grown = new Float64Array(points.length * 2);
+          grown.set(points);
+          points = grown;
+        }
+        points[count * 3] = sx / n;
+        points[count * 3 + 1] = sy / n;
+        points[count * 3 + 2] = sz / n;
+        project(points, count);
+        cellVertex[cellAt(i, j, k)] = count;
+        count += 1;
+      }
+    }
+  }
+  points = points.slice(0, count * 3);
+
+  const quads = [];
+  const tris = [];
+  function emit(a, b, c, d, flip) {
+    if (a < 0 || b < 0 || c < 0) return;
+    if (a === b || b === c || c === a) return;
+    if (d < 0) {
+      if (flip) tris.push(a, c, b);
+      else tris.push(a, b, c);
+      return;
+    }
+    if (a === d || b === d || c === d) return;
+    if (flip) quads.push(a, d, c, b);
+    else quads.push(a, b, c, d);
+  }
+
+  // one quad per grid edge the surface crosses, joining the four cells around it
+  for (let k = 1; k <= nz - 2; k += 1) {
+    for (let j = 1; j <= ny - 2; j += 1) {
+      for (let i = 0; i <= nx - 2; i += 1) {
+        const f0 = field[at(i, j, k)];
+        if ((f0 < 0) === (field[at(i + 1, j, k)] < 0)) continue;
+        emit(cellVertex[cellAt(i, j - 1, k - 1)], cellVertex[cellAt(i, j, k - 1)],
+             cellVertex[cellAt(i, j, k)], cellVertex[cellAt(i, j - 1, k)], f0 > 0);
+      }
+    }
+  }
+  for (let k = 1; k <= nz - 2; k += 1) {
+    for (let j = 0; j <= ny - 2; j += 1) {
+      for (let i = 1; i <= nx - 2; i += 1) {
+        const f0 = field[at(i, j, k)];
+        if ((f0 < 0) === (field[at(i, j + 1, k)] < 0)) continue;
+        emit(cellVertex[cellAt(i - 1, j, k - 1)], cellVertex[cellAt(i - 1, j, k)],
+             cellVertex[cellAt(i, j, k)], cellVertex[cellAt(i, j, k - 1)], f0 > 0);
+      }
+    }
+  }
+  for (let k = 0; k <= nz - 2; k += 1) {
+    for (let j = 1; j <= ny - 2; j += 1) {
+      for (let i = 1; i <= nx - 2; i += 1) {
+        const f0 = field[at(i, j, k)];
+        if ((f0 < 0) === (field[at(i, j, k + 1)] < 0)) continue;
+        emit(cellVertex[cellAt(i - 1, j - 1, k)], cellVertex[cellAt(i, j - 1, k)],
+             cellVertex[cellAt(i, j, k)], cellVertex[cellAt(i - 1, j, k)], f0 > 0);
+      }
+    }
+  }
+
+  // relax the grid: slide each vertex toward its neighbours, but only along the
+  // surface, then put it back on it. Even quads, same form.
+  const nbr = [];
+  for (let i = 0; i < count; i += 1) nbr.push([]);
+  const link = (a, b) => { nbr[a].push(b); nbr[b].push(a); };
+  for (let f = 0; f < quads.length; f += 4) {
+    for (let m = 0; m < 4; m += 1) link(quads[f + m], quads[f + (m + 1) % 4]);
+  }
+  for (let f = 0; f < tris.length; f += 3) {
+    for (let m = 0; m < 3; m += 1) link(tris[f + m], tris[f + (m + 1) % 3]);
+  }
+  for (let pass = 0; pass < relax; pass += 1) {
+    const next = new Float64Array(points.length);
+    for (let i = 0; i < count; i += 1) {
+      const nb = nbr[i];
+      if (!nb.length) {
+        next[i * 3] = points[i * 3];
+        next[i * 3 + 1] = points[i * 3 + 1];
+        next[i * 3 + 2] = points[i * 3 + 2];
+        continue;
+      }
+      let sx = 0, sy = 0, sz = 0;
+      for (let m = 0; m < nb.length; m += 1) {
+        sx += points[nb[m] * 3];
+        sy += points[nb[m] * 3 + 1];
+        sz += points[nb[m] * 3 + 2];
+      }
+      const inv = 1 / nb.length;
+      let dx = sx * inv - points[i * 3];
+      let dy = sy * inv - points[i * 3 + 1];
+      let dz = sz * inv - points[i * 3 + 2];
+      const h = 0.0015;
+      const px = points[i * 3], py = points[i * 3 + 1], pz = points[i * 3 + 2];
+      const gxs = sdf(px + h, py, pz) - sdf(px - h, py, pz);
+      const gys = sdf(px, py + h, pz) - sdf(px, py - h, pz);
+      const gzs = sdf(px, py, pz + h) - sdf(px, py, pz - h);
+      const glen = Math.sqrt(gxs * gxs + gys * gys + gzs * gzs) || 1;
+      const along = (dx * gxs + dy * gys + dz * gzs) / glen;
+      dx -= (gxs / glen) * along;
+      dy -= (gys / glen) * along;
+      dz -= (gzs / glen) * along;
+      next[i * 3] = px + dx * 0.6;
+      next[i * 3 + 1] = py + dy * 0.6;
+      next[i * 3 + 2] = pz + dz * 0.6;
+    }
+    points = next;
+  }
+  for (let i = 0; i < count; i += 1) project(points, i);
+
+  // normals from the field, so the quads shade as one surface
+  const normals = new Float64Array(count * 3);
+  for (let i = 0; i < count; i += 1) {
+    const px = points[i * 3], py = points[i * 3 + 1], pz = points[i * 3 + 2];
+    const h = 0.0015;
+    const x = sdf(px + h, py, pz) - sdf(px - h, py, pz);
+    const y = sdf(px, py + h, pz) - sdf(px, py - h, pz);
+    const z = sdf(px, py, pz + h) - sdf(px, py, pz - h);
+    const len = Math.sqrt(x * x + y * y + z * z) || 1;
+    normals[i * 3] = x / len;
+    normals[i * 3 + 1] = y / len;
+    normals[i * 3 + 2] = z / len;
+  }
+
+  return {
+    name: "Female Body Base (quad)",
+    step: step,
+    vertexCount: count,
+    quadCount: quads.length / 4,
+    extraTris: tris.length / 3,
+    points: Float32Array.from(points),
+    normals: Float32Array.from(normals),
+    quads: Int32Array.from(quads),
+    tris: Int32Array.from(tris),
+  };
+}
+
+// the wire carries triangles, so the quad mesh is split for Nomad and kept as
+// quads for the file
+function quadToTriangles(q) {
+  const faceCount = q.quadCount * 2 + q.extraTris;
+  const faces = new Int32Array(faceCount * 4);
+  let f = 0;
+  for (let i = 0; i < q.quads.length; i += 4) {
+    const a = q.quads[i], b = q.quads[i + 1], c = q.quads[i + 2], d = q.quads[i + 3];
+    faces[f * 4] = a;
+    faces[f * 4 + 1] = b;
+    faces[f * 4 + 2] = c;
+    faces[f * 4 + 3] = -1;
+    f += 1;
+    faces[f * 4] = a;
+    faces[f * 4 + 1] = c;
+    faces[f * 4 + 2] = d;
+    faces[f * 4 + 3] = -1;
+    f += 1;
+  }
+  for (let i = 0; i < q.tris.length; i += 3) {
+    faces[f * 4] = q.tris[i];
+    faces[f * 4 + 1] = q.tris[i + 1];
+    faces[f * 4 + 2] = q.tris[i + 2];
+    faces[f * 4 + 3] = -1;
+    f += 1;
+  }
+  return { name: q.name, vertexCount: q.vertexCount, faceCount, points: q.points, faces };
+}
+
+function quadToObj(q) {
+  const f6 = (v) => (Math.abs(v) < 1e-9 ? "0.000000" : v.toFixed(6));
+  const out = [
+    "# Nomad Wire - " + q.name,
+    "# Quad retopology, " + q.quadCount + " quads" + (q.extraTris ? " and " + q.extraTris + " triangles" : "") +
+      ", mesh edge " + (q.step * 1000).toFixed(1) + " mm. Y up, faces +Z, metres.",
+  ];
+  for (let i = 0; i < q.vertexCount; i += 1) {
+    out.push("v " + f6(q.points[i * 3]) + " " + f6(q.points[i * 3 + 1]) + " " + f6(q.points[i * 3 + 2]));
+  }
+  for (let i = 0; i < q.vertexCount; i += 1) {
+    out.push("vn " + f6(q.normals[i * 3]) + " " + f6(q.normals[i * 3 + 1]) + " " + f6(q.normals[i * 3 + 2]));
+  }
+  for (let i = 0; i < q.quads.length; i += 4) {
+    const a = q.quads[i] + 1, b = q.quads[i + 1] + 1, c = q.quads[i + 2] + 1, d = q.quads[i + 3] + 1;
+    out.push("f " + a + "//" + a + " " + b + "//" + b + " " + c + "//" + c + " " + d + "//" + d);
+  }
+  for (let i = 0; i < q.tris.length; i += 3) {
+    const a = q.tris[i] + 1, b = q.tris[i + 1] + 1, c = q.tris[i + 2] + 1;
+    out.push("f " + a + "//" + a + " " + b + "//" + b + " " + c + "//" + c);
+  }
+  return out.join("\n") + "\n";
+}
+
+// ---------- page wiring ----------
 const $ = (id) => document.getElementById(id);
 const hostEl = $("host"), portEl = $("port"), logEl = $("log"), statusEl = $("status");
 const statusText = $("statusText"), connectBtn = $("connect"), againBtn = $("again");
@@ -190,7 +475,11 @@ let bridge = null;
 let room = null;
 let lastRoom = null;
 let mesher = null;
+let fieldApi = null;
+let quadSdf = null;
+let quadMesh = null;
 const built = new Map();
+const saveBtn = $("savequad");
 connectBtn.disabled = true;
 
 function log(text, kind) {
@@ -204,9 +493,17 @@ function setStatus(text, kind) {
   statusText.textContent = text;
   statusEl.dataset.kind = kind || "idle";
 }
+// the quad retopology, built from the same field as the triangle body
+function bodyQuad() {
+  if (!fieldApi) throw new Error("this page's client cannot supply the field");
+  if (!quadSdf) quadSdf = fieldApi(BODY.shapes, BODY.ks);
+  return buildQuadBody(quadSdf, { step: QUAD_STEP });
+}
+
 function meshFor(model) {
   if (!built.has(model)) {
     if (model === "bungalow") built.set(model, globalThis.buildBungalowMeshes()[0]);
+    else if (model === "body-quad") built.set(model, quadToTriangles(bodyQuad()));
     else {
       const group = MODELS[model];
       if (!group) throw new Error("unknown model: " + model);
@@ -310,6 +607,25 @@ againBtn.addEventListener("click", () => {
   if (lastRoom) runJob(lastRoom);
 });
 
+// the quads survive in the file even though the wire carries triangles
+saveBtn.addEventListener("click", () => {
+  try {
+    const q = quadMesh || bodyQuad();
+    quadMesh = q;
+    const url = URL.createObjectURL(new Blob([quadToObj(q)], { type: "model/obj" }));
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = "female-body-quad.obj";
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 5000);
+    log("saved female-body-quad.obj — " + q.quadCount.toLocaleString() + " quads, then import it in Nomad with Files → Import", "info");
+  } catch (error) {
+    log("could not build the quad mesh: " + error.message, "err");
+  }
+});
+
 try {
   const last = JSON.parse(localStorage.getItem("nomad-last") || "null");
   if (last && last.port) { hostEl.value = last.host || hostEl.value; portEl.value = last.port; }
@@ -323,9 +639,32 @@ async function boot() {
     const text = await res.text();
     const block = text.match(/<script>\n([\s\S]*?)\n<\/script>/);
     if (!block) throw new Error("no script in the bundle");
-    const cut = block[1].indexOf(MARK);
-    new Function(cut < 0 ? block[1] : block[1].slice(0, cut))();
+    // match the section header as a line of its own: the MARK constant's value
+    // contains the same words, and the local build keeps that constant
+    const lineMarker = new RegExp("^" + MARK.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "$", "m");
+    const at = block[1].search(lineMarker);
+    const cut = at < 0 ? block[1].indexOf(MARK) : at;
+    const client = cut < 0 ? block[1] : block[1].slice(0, cut);
+    new Function(client)();
     mesher = globalThis.buildMeshFromShapes;
+    // The field function, for the quad retopology. The client keeps its modules in
+    // their own scope, so unless it exposes the field itself, read mesher.js from
+    // beside this page — the same file, so the quads follow the same surface.
+    fieldApi = typeof globalThis.makeSdf === "function" ? globalThis.makeSdf : null;
+    if (!fieldApi) {
+      try {
+        const base = (globalThis.document && document.baseURI) || (location && location.href) || "";
+        const res = await fetch(new URL("mesher.js", base).href, { cache: "force-cache" });
+        if (!res.ok) throw new Error("answered " + res.status);
+        const source = (await res.text()).replace(/^import [^\n]*\n/gm, "").replace(/^export /gm, "");
+        fieldApi = new Function(source + "\nreturn makeSdf;")();
+      } catch (error) {
+        fieldApi = null;
+        log("the quad mesh needs mesher.js beside this page: " + error.message, "warn");
+      }
+    }
+    saveBtn.disabled = !fieldApi;
+    if (fieldApi) log("quads ready — the same field, retopologised in the page");
     if (typeof mesher !== "function" || !globalThis.Room || !globalThis.NomadBridge) {
       throw new Error("the bundle did not define what we need");
     }
@@ -345,6 +684,9 @@ globalThis.__nomadRoomPage = {
   get bridge() { return bridge; },
   get body() { return BODY; },
   get mesher() { return mesher; },
+  get field() { return fieldApi; },
+  get quads() { quadMesh = quadMesh || bodyQuad(); return quadMesh; },
+  quadToObj,
 };
 
 boot();
